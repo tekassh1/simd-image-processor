@@ -12,6 +12,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(JPEG_TURBO_VERSION 3.2.1)
 
+if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    message(WARNING "Project is expected to be built with clang (current: ${CMAKE_CXX_COMPILER_ID})")
+endif()
+
 set(JPEG_TURBO_INSTALL_DIR
     "${CMAKE_BINARY_DIR}/_deps/libjpeg-turbo"
 )
@@ -68,6 +72,11 @@ target_compile_options(imgp PRIVATE
     -fsanitize=address,undefined,leak
     -O3
     -mavx2
+)
+
+set_source_files_properties(
+    ${CMAKE_SOURCE_DIR}/src/simd/processor.cpp
+    PROPERTIES COMPILE_OPTIONS "-mavx2"
 )
 
 target_link_options(imgp PRIVATE

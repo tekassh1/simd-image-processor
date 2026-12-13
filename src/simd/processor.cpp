@@ -1,23 +1,54 @@
 #include "simd/processor.h"
 
-#include "loader/image_loader.h"
+#include "common/image.h"
 #include "common/g_kernel.h"
+#include "common/thread_pool.h"
+#include "common/timer.h"
+#include "loader/image_loader.h"
 
 #include <immintrin.h>
 #include <algorithm>
 #include <cstring>
-#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <filesystem>
 
+namespace {
+
+template <typename Fn>
+void parallelRanges(ThreadPool& thread_pool, std::size_t total, Fn&& fn)
+{
+    if (total == 0) {
+        return;
+    }
+
+    const std::size_t taskCount = std::min(total, thread_pool.size());
+    const std::size_t base = total / taskCount;
+    const std::size_t remainder = total % taskCount;
+
+    for (std::size_t i = 0; i < taskCount; ++i) {
+        const std::size_t begin = i * base + std::min(i, remainder);
+        const std::size_t end = begin + base + (i < remainder ? 1 : 0);
+
+        thread_pool.enqueue([&fn, begin, end]() {
+            fn(begin, end);
+        });
+    }
+
+    thread_pool.wait();
+}
+
+} // namespace
+
+
 void horizontalAVX2(
     const Image& image,
     std::vector<float>& temp,
-    const std::vector<float>& kernel
+    const std::vector<float>& kernel,
+    int yBegin,
+    int yEnd
 ) {
     const int width = image.width;
-    const int height = image.height;
 
     const int rowSize = width * image.channels;
 
@@ -50,7 +81,7 @@ void horizontalAVX2(
         temp[outputIndex] = sum;
     };
 
-    for (int y = 0; y < height; ++y) {
+    for (int y = yBegin; y < yEnd; ++y) {
         const unsigned char* srcRow =
             image.pixels.data() + static_cast<std::size_t>(y) * rowSize;
 
@@ -103,7 +134,9 @@ void horizontalAVX2(
 void verticalAVX2(
     Image& image,
     const std::vector<float>& temp,
-    const std::vector<float>& kernel
+    const std::vector<float>& kernel,
+    int yBegin,
+    int yEnd
 ) {
     const int width = image.width;
     const int height = image.height;
@@ -114,7 +147,7 @@ void verticalAVX2(
     const __m256 maxValue = _mm256_set1_ps(255.0f);
     const __m256 half = _mm256_set1_ps(0.5f);
 
-    for (int y = 0; y < height; ++y) {
+    for (int y = yBegin; y < yEnd; ++y) {
         int j = 0;
 
         for (; j + 8 <= rowSize; j += 8) {
@@ -204,37 +237,79 @@ void gaussianBlurAVX2(
     const std::vector<float>& kernel
 ) {
     const std::size_t totalSize = image.pixels.size();
+    const int height = image.height;
 
     std::vector<float> temp(totalSize);
 
-    horizontalAVX2(image, temp, kernel);
-    verticalAVX2(image, temp, kernel);
+    TIME_BLOCK("Horizontal pass SIMD",
+        horizontalAVX2(image, temp, kernel, 0, height)
+    );
+
+    TIME_BLOCK("Vertical pass SIMD",
+        verticalAVX2(image, temp, kernel, 0, height)
+    );
 }
 
-void invertAVX2(Image& image)
-{
-    const std::size_t totalSize = image.pixels.size();
+void gaussianBlurAVX2Mt(
+    Image& image,
+    const std::vector<float>& kernel,
+    ThreadPool& thread_pool
+) {
+    if (image.width == 0 || image.height == 0) {
+        return;
+    }
 
+    std::vector<float> temp(image.pixels.size());
+
+    TIME_BLOCK("Horizontal pass SIMD MT",
+        parallelRanges(
+            thread_pool,
+            static_cast<std::size_t>(image.height),
+            [&](std::size_t begin, std::size_t end) {
+                horizontalAVX2(
+                    image, temp, kernel,
+                    static_cast<int>(begin), static_cast<int>(end)
+                );
+            }
+        )
+    );
+
+    TIME_BLOCK("Vertical pass SIMD MT",
+        parallelRanges(
+            thread_pool,
+            static_cast<std::size_t>(image.height),
+            [&](std::size_t begin, std::size_t end) {
+                verticalAVX2(
+                    image, temp, kernel,
+                    static_cast<int>(begin), static_cast<int>(end)
+                );
+            }
+        )
+    );
+}
+
+static void invertAVX2Range(
+    unsigned char* data,
+    std::size_t begin,
+    std::size_t end
+) {
     const __m256i maxValue = _mm256_set1_epi8(-1);
 
-    std::size_t i = 0;
+    std::size_t i = begin;
 
-    for (; i + 128 <= totalSize; i += 128) {
+    for (; i + 128 <= end; i += 128) {
 
         __m256i pixels0 = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i*>(image.pixels.data() + i)
+            reinterpret_cast<const __m256i*>(data + i)
         );
-
         __m256i pixels1 = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i*>(image.pixels.data() + i + 32)
+            reinterpret_cast<const __m256i*>(data + i + 32)
         );
-
         __m256i pixels2 = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i*>(image.pixels.data() + i + 64)
+            reinterpret_cast<const __m256i*>(data + i + 64)
         );
-
         __m256i pixels3 = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i*>(image.pixels.data() + i + 96)
+            reinterpret_cast<const __m256i*>(data + i + 96)
         );
 
         pixels0 = _mm256_sub_epi8(maxValue, pixels0);
@@ -242,61 +317,57 @@ void invertAVX2(Image& image)
         pixels2 = _mm256_sub_epi8(maxValue, pixels2);
         pixels3 = _mm256_sub_epi8(maxValue, pixels3);
 
-        _mm256_storeu_si256(
-            reinterpret_cast<__m256i*>(image.pixels.data() + i),
-            pixels0
-        );
-
-        _mm256_storeu_si256(
-            reinterpret_cast<__m256i*>(image.pixels.data() + i + 32),
-            pixels1
-        );
-
-        _mm256_storeu_si256(
-            reinterpret_cast<__m256i*>(image.pixels.data() + i + 64),
-            pixels2
-        );
-
-        _mm256_storeu_si256(
-            reinterpret_cast<__m256i*>(image.pixels.data() + i + 96),
-            pixels3
-        );
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(data + i), pixels0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(data + i + 32), pixels1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(data + i + 64), pixels2);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(data + i + 96), pixels3);
     }
 
-    for (; i + 32 <= totalSize; i += 32) {
+    for (; i + 32 <= end; i += 32) {
         __m256i pixels = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i*>(image.pixels.data() + i)
+            reinterpret_cast<const __m256i*>(data + i)
         );
 
         pixels = _mm256_sub_epi8(maxValue, pixels);
 
         _mm256_storeu_si256(
-            reinterpret_cast<__m256i*>(image.pixels.data() + i),
+            reinterpret_cast<__m256i*>(data + i),
             pixels
         );
     }
 
-    for (; i < totalSize; ++i) {
-        image.pixels[i] = 255 - image.pixels[i];
+    for (; i < end; ++i) {
+        data[i] = 255 - data[i];
     }
 }
 
-Image resizeAVX2(const Image& source)
+void invertAVX2(Image& image)
 {
+    invertAVX2Range(image.pixels.data(), 0, image.pixels.size());
+}
+
+void invertAVX2Mt(Image& image, ThreadPool& thread_pool)
+{
+    unsigned char* data = image.pixels.data();
+
+    parallelRanges(
+        thread_pool,
+        image.pixels.size(),
+        [data](std::size_t begin, std::size_t end) {
+            invertAVX2Range(data, begin, end);
+        }
+    );
+}
+
+static void resizeAVX2Rows(
+    const Image& source,
+    Image& result,
+    int yBegin,
+    int yEnd
+) {
     constexpr int RESULT_WIDTH = 1024;
     constexpr int RESULT_HEIGHT = 1024;
     constexpr int CHANNELS = 3;
-
-    Image result;
-
-    result.width = RESULT_WIDTH;
-    result.height = RESULT_HEIGHT;
-    result.channels = CHANNELS;
-
-    result.pixels.resize(
-        static_cast<std::size_t>(RESULT_WIDTH) *
-        RESULT_HEIGHT * CHANNELS
-    );
 
     const std::size_t sourceRowBytes =
         static_cast<std::size_t>(source.width) * CHANNELS;
@@ -321,7 +392,7 @@ Image resizeAVX2(const Image& source)
 
     int cachedSrcY = -1;
 
-    for (int y = 0; y < RESULT_HEIGHT; ++y) {
+    for (int y = yBegin; y < yEnd; ++y) {
 
         const int srcY =
             y * source.height / RESULT_HEIGHT;
@@ -440,48 +511,119 @@ Image resizeAVX2(const Image& source)
                 source.pixels[srcIndex + 2];
         }
     }
+}
+
+static Image makeResizeResult()
+{
+    constexpr int RESULT_WIDTH = 1024;
+    constexpr int RESULT_HEIGHT = 1024;
+    constexpr int CHANNELS = 3;
+
+    Image result;
+
+    result.width = RESULT_WIDTH;
+    result.height = RESULT_HEIGHT;
+    result.channels = CHANNELS;
+
+    result.pixels.resize(
+        static_cast<std::size_t>(RESULT_WIDTH) *
+        RESULT_HEIGHT * CHANNELS
+    );
 
     return result;
 }
 
-void processImageAVX2(const std::string& path) {
-    // auto start = std::chrono::steady_clock::now();
+Image resizeAVX2(const Image& source)
+{
+    Image result = makeResizeResult();
 
-    Image image = loadImage(path);
+    resizeAVX2Rows(source, result, 0, result.height);
 
-    // auto end = std::chrono::steady_clock::now();
-    // std::chrono::duration<double> elapsed = end - start;
-    // std::cout << "Load image: " << elapsed.count() << " s." << std::endl;
+    return result;
+}
 
-    // start = std::chrono::steady_clock::now();
+Image resizeAVX2Mt(const Image& source, ThreadPool& thread_pool)
+{
+    Image result = makeResizeResult();
 
-    Image resultImage = resizeAVX2(image);
+    parallelRanges(
+        thread_pool,
+        static_cast<std::size_t>(result.height),
+        [&](std::size_t begin, std::size_t end) {
+            resizeAVX2Rows(
+                source, result,
+                static_cast<int>(begin), static_cast<int>(end)
+            );
+        }
+    );
 
-    // end = std::chrono::steady_clock::now();
-    // elapsed = end - start;
-    // std::cout << "Resize image: " << elapsed.count() << " s." << std::endl;
+    return result;
+}
 
-    // start = std::chrono::steady_clock::now();
+void processImageAVX2(const std::string& path)
+{
+    TIME_BLOCK("Total SIMD",
+        Image image;
 
-	gaussianBlurAVX2(resultImage, generateGKernel());
+        TIME_BLOCK("Load image SIMD",
+            image = loadImage(path)
+        );
 
-    // end = std::chrono::steady_clock::now();
-    // elapsed = end - start;
-    // std::cout << "Gaussian blur image: " << elapsed.count() << " s." << std::endl;
+        Image resultImage;
 
-    // start = std::chrono::steady_clock::now();
+        TIME_BLOCK("Resize image SIMD",
+            resultImage = resizeAVX2(image)
+        );
 
-    invertAVX2(resultImage);
+        TIME_BLOCK("Gaussian blur image SIMD",
+            gaussianBlurAVX2(resultImage, generateGKernel())
+        );
 
-    // end = std::chrono::steady_clock::now();
-    // elapsed = end - start;
-    // std::cout << "Invert image: " << elapsed.count() << " s." << std::endl;
+        TIME_BLOCK("Invert image SIMD",
+            invertAVX2(resultImage)
+        );
 
-    // start = std::chrono::steady_clock::now();
+        TIME_BLOCK("Save image SIMD",
+            saveImage(
+                resultImage,
+                "out-" + std::filesystem::path(path).filename().string()
+            )
+        );
+    );
+}
 
-    saveImage(resultImage, "out-" + std::filesystem::path(path).filename().string());
+void processImageAVX2Mt(ThreadPool& thread_pool, const std::string& path)
+{
+    TIME_BLOCK("Total SIMD MT",
+        Image image;
 
-    // end = std::chrono::steady_clock::now();
-    // elapsed = end - start;
-    // std::cout << "Save image: " << elapsed.count() << " s." << std::endl;
+        TIME_BLOCK("Load image SIMD MT",
+            image = loadImage(path)
+        );
+
+        Image resultImage;
+
+        TIME_BLOCK("Resize image SIMD MT",
+            resultImage = resizeAVX2Mt(image, thread_pool)
+        );
+
+        TIME_BLOCK("Gaussian blur image SIMD MT",
+            gaussianBlurAVX2Mt(
+                resultImage,
+                generateGKernel(),
+                thread_pool
+            )
+        );
+
+        TIME_BLOCK("Invert image SIMD MT",
+            invertAVX2Mt(resultImage, thread_pool)
+        );
+
+        TIME_BLOCK("Save image SIMD MT",
+            saveImage(
+                resultImage,
+                "out-" + std::filesystem::path(path).filename().string()
+            )
+        );
+    );
 }
